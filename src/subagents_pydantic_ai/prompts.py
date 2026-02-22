@@ -17,12 +17,6 @@ SUBAGENT_SYSTEM_PROMPT = """You are a specialized subagent working on a delegate
 You have been spawned by a parent agent to handle a specific task. Focus entirely
 on completing the assigned task to the best of your ability.
 
-## Communication
-- If you need clarification, use the `ask_parent` tool to ask the parent agent
-- Keep questions specific and actionable
-- Do not ask unnecessary questions - use your judgment when possible
-- If you cannot complete a task, explain why clearly
-
 ## Task Completion
 - Complete the task thoroughly before returning
 - Provide clear, structured results

@@ -19,8 +19,7 @@ class TestSystemPrompts:
     def test_subagent_system_prompt_content(self):
         """Test SUBAGENT_SYSTEM_PROMPT has expected content."""
         assert "specialized subagent" in SUBAGENT_SYSTEM_PROMPT
-        assert "ask_parent" in SUBAGENT_SYSTEM_PROMPT
-        assert "Communication" in SUBAGENT_SYSTEM_PROMPT
+        assert "Task Completion" in SUBAGENT_SYSTEM_PROMPT
 
     def test_dual_mode_system_prompt_content(self):
         """Test DUAL_MODE_SYSTEM_PROMPT has expected content."""

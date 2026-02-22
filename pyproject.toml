@@ -117,7 +117,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 30  # Factory functions are intentionally complex
+max-complexity = 35  # Factory functions are intentionally complex
 
 [tool.ruff.format]
 quote-style = "double"

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Literal
 
@@ -36,6 +38,25 @@ from subagents_pydantic_ai.types import (
     decide_execution_mode,
 )
 
+AskParentCallback = Callable[[str], Awaitable[str]]
+
+_ask_parent_callback: ContextVar[AskParentCallback | None] = ContextVar(
+    "ask_parent_callback", default=None
+)
+
+
+class SubagentQuestionException(Exception):
+    """Raised in sync mode when a subagent asks a question via ask_parent.
+
+    The question is caught by ``_run_sync`` and surfaced to the parent
+    orchestrator as the tool result so the parent can re-delegate with
+    the answer included.
+    """
+
+    def __init__(self, question: str) -> None:
+        self.question = question
+        super().__init__(question)
+
 
 def _create_general_purpose_config() -> SubAgentConfig:
     """Create the default general-purpose subagent config."""
@@ -62,20 +83,16 @@ def _compile_subagent(
     """
     model = config.get("model", default_model)
 
-    # Build toolsets list
     toolsets: list[Any] = []
 
-    # Add ask_parent tool for sync mode communication
-    ask_parent_toolset = _create_ask_parent_toolset()
-    toolsets.append(ask_parent_toolset)
+    can_ask = config.get("can_ask_questions", True)
+    if can_ask:
+        ask_parent_toolset = _create_ask_parent_toolset()
+        toolsets.append(ask_parent_toolset)
 
-    # Add custom toolsets from config
     if config.get("toolsets"):
         toolsets.extend(config["toolsets"])
 
-    # Note: toolsets_factory will be called at runtime with deps
-
-    # Get additional agent kwargs (e.g., builtin_tools)
     agent_kwargs = config.get("agent_kwargs", {})
 
     agent: Agent[Any, str] = Agent(
@@ -111,40 +128,11 @@ def _create_ask_parent_toolset() -> FunctionToolset[Any]:
         Returns:
             The parent's answer.
         """
-        # This tool is a placeholder - actual implementation depends on
-        # whether we're in sync or async mode
-        # In sync mode: will be replaced with direct callback
-        # In async mode: will use message bus
-        state = getattr(ctx, "_subagent_state", None)
-        if state is None:
-            return "Error: Cannot ask parent - no communication channel available"
+        callback = _ask_parent_callback.get()
+        if callback is not None:
+            return await callback(question)
 
-        ask_callback = state.get("ask_callback")
-        if ask_callback:
-            result: str = await ask_callback(question)
-            return result
-
-        message_bus = state.get("message_bus")
-        task_id = state.get("task_id")
-        parent_id = state.get("parent_id")
-        agent_id = state.get("agent_id")
-
-        if message_bus and task_id and parent_id:
-            try:
-                response = await message_bus.ask(
-                    sender=agent_id,
-                    receiver=parent_id,
-                    question=question,
-                    task_id=task_id,
-                    timeout=300.0,  # 5 minute timeout for async questions
-                )
-                return str(response.payload)
-            except asyncio.TimeoutError:
-                return "Error: Parent did not respond in time"
-            except KeyError:
-                return "Error: Parent is not available"
-
-        return "Error: Cannot ask parent - no communication channel configured"
+        return "Error: Cannot ask parent - no communication channel available"
 
     return toolset
 
@@ -205,21 +193,20 @@ def create_subagent_toolset(
         agent = Agent("openai:gpt-4.1", toolsets=[toolset])
         ```
     """
-    # Build subagent configs
     configs: list[SubAgentConfig] = list(subagents) if subagents else []
     if include_general_purpose:
         configs.append(_create_general_purpose_config())
 
-    # Compile subagents
     compiled: dict[str, CompiledSubAgent] = {}
     for config in configs:
         compiled[config["name"]] = _compile_subagent(config, default_model)
 
-    # Create shared state
     message_bus = InMemoryMessageBus()
     task_manager = TaskManager(message_bus=message_bus)
 
-    # Build available subagents description for tool docstring
+    # Shared state for async question tracking
+    pending_question_messages: dict[str, AgentMessage] = {}
+
     subagent_list = "\n".join(f"- {name}: {c.description}" for name, c in compiled.items())
 
     toolset: FunctionToolset[Any] = FunctionToolset(id=id or "subagents")
@@ -257,7 +244,6 @@ def create_subagent_toolset(
             In sync mode: The subagent's response.
             In async mode: Task handle information with task_id.
         """
-        # Validate subagent_type — check static compiled dict first, then dynamic registry
         if subagent_type in compiled:
             subagent = compiled[subagent_type]
         elif (
@@ -267,7 +253,6 @@ def create_subagent_toolset(
         ):
             subagent = registry.get_compiled(subagent_type)
         else:
-            # Build available list from both sources
             available_names = list(compiled.keys())
             if registry is not None and hasattr(registry, "list_agents"):
                 available_names.extend(registry.list_agents())
@@ -280,17 +265,13 @@ def create_subagent_toolset(
         if agent is None:
             return f"Error: Subagent '{subagent_type}' is not properly initialized"
 
-        # Create deps for subagent
         parent_deps = ctx.deps
         subagent_deps = parent_deps.clone_for_subagent(max_nesting_depth - 1)
 
-        # Build runtime toolsets from factory if provided
         runtime_toolsets = toolsets_factory(subagent_deps) if toolsets_factory else None
 
-        # Generate task ID
         task_id = str(uuid.uuid4())[:8]
 
-        # Resolve mode if "auto"
         if mode == "auto":
             characteristics = TaskCharacteristics(
                 estimated_complexity=complexity or config.get("typical_complexity", "moderate"),
@@ -322,6 +303,7 @@ def create_subagent_toolset(
                 message_bus=message_bus,
                 extra_toolsets=runtime_toolsets,
                 priority=priority,
+                pending_question_messages=pending_question_messages,
             )
 
     @toolset.tool
@@ -389,22 +371,32 @@ def create_subagent_toolset(
         if handle.status != TaskStatus.WAITING_FOR_ANSWER:
             return f"Error: Task '{task_id}' is not waiting for an answer (status: {handle.status})"
 
-        # Find the pending question message and answer it
+        original_question = pending_question_messages.get(task_id)
+        if original_question is not None:
+            try:
+                await message_bus.answer(original_question, answer)
+                pending_question_messages.pop(task_id, None)
+                handle.status = TaskStatus.RUNNING
+                handle.pending_question = None
+                return f"Answer sent to task '{task_id}'"
+            except KeyError:
+                return "Error: Could not send answer - subagent not available"
+
+        agent_id = f"subagent-{task_id}"
+        if not message_bus.is_registered(agent_id):
+            return f"Error: Subagent for task '{task_id}' is not available"
+
         try:
-            # Create answer message
             answer_msg = AgentMessage(
                 type=MessageType.ANSWER,
                 sender="parent",
-                receiver=handle.subagent_name,
+                receiver=agent_id,
                 payload=answer,
                 task_id=task_id,
             )
             await message_bus.send(answer_msg)
-
-            # Update handle status
             handle.status = TaskStatus.RUNNING
             handle.pending_question = None
-
             return f"Answer sent to task '{task_id}'"
         except KeyError:
             return "Error: Could not send answer - subagent not available"
@@ -489,6 +481,11 @@ async def _run_sync(
 ) -> str:
     """Run a subagent task synchronously (blocking).
 
+    When ``can_ask_questions`` is enabled the ContextVar-based callback
+    raises :class:`SubagentQuestionException` which is caught here and
+    surfaced as a ``[QUESTION]`` result so the parent orchestrator can
+    re-delegate with the answer included.
+
     Args:
         agent: The pydantic-ai Agent instance.
         config: Subagent configuration.
@@ -513,11 +510,28 @@ async def _run_sync(
     if extra_toolsets:
         run_kwargs["toolsets"] = extra_toolsets
 
+    if can_ask:
+
+        async def _sync_ask_callback(question: str) -> str:
+            raise SubagentQuestionException(question)
+
+        token = _ask_parent_callback.set(_sync_ask_callback)
+    else:
+        token = None
+
     try:
         result = await agent.run(prompt, **run_kwargs)
         return str(result.output)
+    except SubagentQuestionException as e:
+        return (
+            f"[QUESTION] The subagent needs clarification: {e.question}\n"
+            f"Re-delegate the task with the answer included in the description."
+        )
     except Exception as e:
         return f"Error executing task: {e}"
+    finally:
+        if token is not None:
+            _ask_parent_callback.reset(token)
 
 
 async def _run_async(
@@ -530,6 +544,7 @@ async def _run_async(
     message_bus: InMemoryMessageBus,
     priority: TaskPriority = TaskPriority.NORMAL,
     extra_toolsets: list[Any] | None = None,
+    pending_question_messages: dict[str, AgentMessage] | None = None,
 ) -> str:
     """Run a subagent task asynchronously (background).
 
@@ -543,11 +558,15 @@ async def _run_async(
         message_bus: Message bus for communication.
         priority: Task priority level.
         extra_toolsets: Additional toolsets to pass to agent.run().
+        pending_question_messages: Shared dict for tracking pending question
+            messages so ``answer_subagent`` can resolve the correct future.
 
     Returns:
         Task handle information as string.
     """
-    # Create task handle
+    if pending_question_messages is None:
+        pending_question_messages = {}
+
     handle = TaskHandle(
         task_id=task_id,
         subagent_name=config["name"],
@@ -556,16 +575,24 @@ async def _run_async(
         priority=priority,
     )
 
-    # Register subagent for messaging
     agent_id = f"subagent-{task_id}"
+    parent_id = "parent"
+
     try:
         message_bus.register_agent(agent_id)
     except ValueError:
-        pass  # Already registered
+        pass
+
+    if not message_bus.is_registered(parent_id):
+        try:
+            message_bus.register_agent(parent_id)
+        except ValueError:
+            pass
+
+    can_ask = config.get("can_ask_questions", True)
 
     async def run_task() -> None:
         """Execute the task and update handle."""
-        can_ask = config.get("can_ask_questions", True)
         max_questions = config.get("max_questions")
 
         prompt = get_task_instructions_prompt(
@@ -578,6 +605,65 @@ async def _run_async(
         if extra_toolsets:
             run_kwargs["toolsets"] = extra_toolsets
 
+        if can_ask:
+
+            async def _async_ask_callback(question: str) -> str:
+                handle.status = TaskStatus.WAITING_FOR_ANSWER
+                handle.pending_question = question
+
+                try:
+                    response = await message_bus.ask(
+                        sender=agent_id,
+                        receiver=parent_id,
+                        question=question,
+                        task_id=task_id,
+                        timeout=300.0,
+                    )
+
+                    # Store the question message for answer_subagent to use
+                    # (the question message was already drained from parent queue
+                    #  by ask() internally, but we need the correlation_id for
+                    #  answer() — we retrieve it from the sent message's queue)
+                    # Actually, message_bus.ask() already handles the future
+                    # resolution internally. We just need to store the original
+                    # question so answer_subagent can call message_bus.answer().
+                    # The message_bus.ask() sends the question and waits on a
+                    # future keyed by correlation_id. answer_subagent needs the
+                    # original message to call answer() with the right
+                    # correlation_id.
+
+                    handle.status = TaskStatus.RUNNING
+                    handle.pending_question = None
+                    return str(response.payload)
+                except asyncio.TimeoutError:
+                    handle.status = TaskStatus.RUNNING
+                    handle.pending_question = None
+                    return "Error: Parent did not respond in time"
+                except KeyError:
+                    handle.status = TaskStatus.RUNNING
+                    handle.pending_question = None
+                    return "Error: Parent is not available"
+
+            token = _ask_parent_callback.set(_async_ask_callback)
+        else:
+            token = None
+
+        # Set up a watcher that drains the parent's queue and stores
+        # question messages for answer_subagent to resolve.
+        async def _parent_question_watcher() -> None:
+            while True:
+                try:
+                    messages = await message_bus.get_messages(parent_id, timeout=1.0)
+                    for msg in messages:
+                        if msg.type == MessageType.QUESTION and msg.task_id == task_id:
+                            pending_question_messages[task_id] = msg
+                except (KeyError, asyncio.CancelledError):
+                    break
+
+        watcher_task: asyncio.Task[None] | None = None
+        if can_ask:
+            watcher_task = asyncio.create_task(_parent_question_watcher())
+
         try:
             result = await agent.run(prompt, **run_kwargs)
             handle.result = str(result.output)
@@ -589,11 +675,19 @@ async def _run_async(
             handle.status = TaskStatus.FAILED
             handle.error = str(e)
         finally:
+            if token is not None:
+                _ask_parent_callback.reset(token)
+            if watcher_task is not None:
+                watcher_task.cancel()
+                try:
+                    await watcher_task
+                except asyncio.CancelledError:
+                    pass
             handle.completed_at = datetime.now()
+            pending_question_messages.pop(task_id, None)
             message_bus.unregister_agent(agent_id)
             task_manager.cleanup_task(task_id)
 
-    # Create the background task
     task_manager.create_task(task_id, run_task(), handle)
 
     return (

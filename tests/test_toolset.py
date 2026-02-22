@@ -11,6 +11,8 @@ import pytest
 
 from subagents_pydantic_ai import SubAgentConfig, create_subagent_toolset
 from subagents_pydantic_ai.toolset import (
+    SubagentQuestionException,
+    _ask_parent_callback,
     _create_ask_parent_toolset,
     _create_general_purpose_config,
     _run_async,
@@ -34,7 +36,6 @@ class MockRunContext:
     """Mock run context for testing."""
 
     deps: MockDeps
-    _subagent_state: dict[str, Any] | None = None
 
 
 class MockResult:
@@ -105,7 +106,6 @@ class TestCompileSubagent:
             compiled = _compile_subagent(config, "openai:gpt-4")
 
             assert compiled.agent is not None
-            # Should use config's model, not default
             mock_agent_class.assert_called_once()
             call_kwargs = mock_agent_class.call_args
             assert call_kwargs[0][0] == "openai:gpt-3.5-turbo"
@@ -135,10 +135,60 @@ class TestCompileSubagent:
             compiled = _compile_subagent(config, "openai:gpt-4")
 
             assert compiled.agent is not None
-            # Should pass both ask_parent and custom toolset via constructor
             call_kwargs = mock_agent_class.call_args
             passed_toolsets = call_kwargs.kwargs.get("toolsets", [])
+            # ask_parent + custom (can_ask_questions defaults to True)
             assert len(passed_toolsets) == 2
+
+    def test_compile_with_can_ask_questions_false(self):
+        """Test compiling subagent with can_ask_questions=False omits ask_parent."""
+        from subagents_pydantic_ai.toolset import _compile_subagent
+
+        config = SubAgentConfig(
+            name="test-agent",
+            description="Test agent",
+            instructions="Test instructions",
+            can_ask_questions=False,
+        )
+
+        with patch("subagents_pydantic_ai.toolset.Agent") as mock_agent_class:
+            mock_agent_class.return_value = MagicMock()
+            _compile_subagent(config, "openai:gpt-4")
+
+            call_kwargs = mock_agent_class.call_args
+            passed_toolsets = call_kwargs.kwargs.get("toolsets", [])
+            # No ask_parent when can_ask_questions=False
+            assert len(passed_toolsets) == 0
+
+    def test_compile_with_can_ask_questions_false_and_custom_toolsets(self):
+        """Test can_ask_questions=False with custom toolsets only includes custom."""
+        from pydantic_ai.toolsets import FunctionToolset
+
+        from subagents_pydantic_ai.toolset import _compile_subagent
+
+        custom_toolset: FunctionToolset[Any] = FunctionToolset(id="custom")
+
+        @custom_toolset.tool
+        async def custom_tool(x: str) -> str:
+            return x
+
+        config = SubAgentConfig(
+            name="test-agent",
+            description="Test agent",
+            instructions="Test instructions",
+            can_ask_questions=False,
+            toolsets=[custom_toolset],
+        )
+
+        with patch("subagents_pydantic_ai.toolset.Agent") as mock_agent_class:
+            mock_agent_class.return_value = MagicMock()
+            _compile_subagent(config, "openai:gpt-4")
+
+            call_kwargs = mock_agent_class.call_args
+            passed_toolsets = call_kwargs.kwargs.get("toolsets", [])
+            # Only custom toolset, no ask_parent
+            assert len(passed_toolsets) == 1
+            assert passed_toolsets[0].id == "custom"
 
     def test_compile_with_agent_kwargs(self):
         """Test compiling subagent with agent_kwargs (e.g., builtin_tools)."""
@@ -155,7 +205,6 @@ class TestCompileSubagent:
             mock_agent_class.return_value = MagicMock()
             _compile_subagent(config, "openai:gpt-4")
 
-            # Verify agent_kwargs were passed
             mock_agent_class.assert_called_once()
             call_kwargs = mock_agent_class.call_args
             assert call_kwargs.kwargs.get("retries") == 3
@@ -173,8 +222,8 @@ class TestCreateAskParentToolset:
         assert "ask_parent" in toolset.tools
 
     @pytest.mark.asyncio
-    async def test_ask_parent_no_state(self):
-        """Test ask_parent with no state returns error."""
+    async def test_ask_parent_no_callback(self):
+        """Test ask_parent with no callback returns error."""
         toolset = _create_ask_parent_toolset()
 
         ask_parent_tool = toolset.tools["ask_parent"]
@@ -186,59 +235,21 @@ class TestCreateAskParentToolset:
         assert "no communication channel" in result
 
     @pytest.mark.asyncio
-    async def test_ask_parent_with_callback(self):
-        """Test ask_parent with callback."""
+    async def test_ask_parent_with_contextvar_callback(self):
+        """Test ask_parent with ContextVar callback."""
         toolset = _create_ask_parent_toolset()
-
         ask_parent_tool = toolset.tools["ask_parent"]
 
         async def mock_callback(q: str) -> str:
             return f"Answer to: {q}"
 
-        ctx = MockRunContext(deps=MockDeps())
-        ctx._subagent_state = {"ask_callback": mock_callback}
-
-        result = await ask_parent_tool.function(ctx, "what is 2+2?")
-        assert result == "Answer to: what is 2+2?"
-
-    @pytest.mark.asyncio
-    async def test_ask_parent_with_message_bus(self):
-        """Test ask_parent with message bus."""
-        from subagents_pydantic_ai import InMemoryMessageBus
-
-        toolset = _create_ask_parent_toolset()
-
-        ask_parent_tool = toolset.tools["ask_parent"]
-
-        message_bus = InMemoryMessageBus()
-        message_bus.register_agent("parent")
-        message_bus.register_agent("subagent-123")
-
-        ctx = MockRunContext(deps=MockDeps())
-        ctx._subagent_state = {
-            "message_bus": message_bus,
-            "task_id": "task-123",
-            "parent_id": "parent",
-            "agent_id": "subagent-123",
-        }
-
-        # Setup answer in background
-        async def answer_question():
-            import asyncio
-
-            await asyncio.sleep(0.05)
-            queue = message_bus._queues["parent"]
-            msg = await queue.get()
-            await message_bus.answer(msg, "the answer is 4")
-
-        import asyncio
-
-        answer_task = asyncio.create_task(answer_question())
-
-        result = await ask_parent_tool.function(ctx, "what is 2+2?")
-        await answer_task
-
-        assert result == "the answer is 4"
+        token = _ask_parent_callback.set(mock_callback)
+        try:
+            ctx = MockRunContext(deps=MockDeps())
+            result = await ask_parent_tool.function(ctx, "what is 2+2?")
+            assert result == "Answer to: what is 2+2?"
+        finally:
+            _ask_parent_callback.reset(token)
 
 
 class TestCreateSubagentToolset:
@@ -388,7 +399,6 @@ class TestCreateSubagentToolset:
             instructions="Dynamic agent",
         )
         dynamic_compiled = _make_mock_compiled_subagent(dynamic_config)
-        # Set up agent.run to return a mock result
         dynamic_compiled.agent.run = AsyncMock(return_value=MockResult("dynamic result"))
 
         registry = MagicMock()
@@ -590,6 +600,80 @@ class TestRunSync:
         assert "Error" in result
         assert "Something went wrong" in result
 
+    @pytest.mark.asyncio
+    async def test_run_sync_question_exception(self):
+        """Test sync execution catches SubagentQuestionException."""
+        mock_agent = MagicMock()
+        mock_agent.run = AsyncMock(side_effect=SubagentQuestionException("What size should it be?"))
+
+        config = SubAgentConfig(
+            name="test",
+            description="Test agent",
+            instructions="Do test",
+            can_ask_questions=True,
+        )
+
+        result = await _run_sync(
+            agent=mock_agent,
+            config=config,
+            description="do the thing",
+            deps=MockDeps(),
+            task_id="task-123",
+        )
+
+        assert "[QUESTION]" in result
+        assert "What size should it be?" in result
+
+    @pytest.mark.asyncio
+    async def test_run_sync_resets_contextvar(self):
+        """Test _run_sync resets ContextVar even on success."""
+        mock_agent = MagicMock()
+        mock_agent.run = AsyncMock(return_value=MockResult("done"))
+
+        config = SubAgentConfig(
+            name="test",
+            description="Test agent",
+            instructions="Do test",
+            can_ask_questions=True,
+        )
+
+        # Verify ContextVar is None before
+        assert _ask_parent_callback.get() is None
+
+        await _run_sync(
+            agent=mock_agent,
+            config=config,
+            description="do the thing",
+            deps=MockDeps(),
+            task_id="task-123",
+        )
+
+        # Verify ContextVar is reset after
+        assert _ask_parent_callback.get() is None
+
+    @pytest.mark.asyncio
+    async def test_run_sync_no_callback_when_cannot_ask(self):
+        """Test _run_sync doesn't set callback when can_ask_questions=False."""
+        mock_agent = MagicMock()
+        mock_agent.run = AsyncMock(return_value=MockResult("done"))
+
+        config = SubAgentConfig(
+            name="test",
+            description="Test agent",
+            instructions="Do test",
+            can_ask_questions=False,
+        )
+
+        await _run_sync(
+            agent=mock_agent,
+            config=config,
+            description="do the thing",
+            deps=MockDeps(),
+            task_id="task-123",
+        )
+
+        assert _ask_parent_callback.get() is None
+
 
 class TestRunAsync:
     """Tests for _run_async function."""
@@ -654,7 +738,6 @@ class TestRunAsync:
             message_bus=message_bus,
         )
 
-        # Wait for task to complete
         await asyncio.sleep(0.1)
 
         handle = task_manager.get_handle("task-123")
@@ -691,7 +774,6 @@ class TestRunAsync:
             message_bus=message_bus,
         )
 
-        # Wait for task to fail
         await asyncio.sleep(0.1)
 
         handle = task_manager.get_handle("task-456")
@@ -803,11 +885,11 @@ class TestAutoModeSelection:
                 ctx,
                 "do something",
                 "helper",
-                "auto",  # auto mode
+                "auto",
                 TaskPriority.NORMAL,
-                "simple",  # complexity override
-                False,  # requires_user_context
-                False,  # may_need_clarification
+                "simple",
+                False,
+                False,
             )
 
             assert result == "Sync result"
@@ -845,11 +927,11 @@ class TestAutoModeSelection:
                 ctx,
                 "do something",
                 "worker",
-                "auto",  # auto mode
+                "auto",
                 TaskPriority.NORMAL,
-                "complex",  # complexity override
-                False,  # requires_user_context
-                False,  # may_need_clarification
+                "complex",
+                False,
+                False,
             )
 
             assert "Task started" in result
@@ -887,11 +969,11 @@ class TestAutoModeSelection:
                 ctx,
                 "do something",
                 "helper",
-                "auto",  # auto mode
+                "auto",
                 TaskPriority.NORMAL,
-                "complex",  # complexity override - would normally be async
-                True,  # requires_user_context - forces sync
-                False,  # may_need_clarification
+                "complex",
+                True,
+                False,
             )
 
             assert result == "Sync result"
@@ -930,10 +1012,9 @@ class TestAutoModeSelection:
                 "do something",
                 "worker",
                 "async",
-                TaskPriority.HIGH,  # priority parameter
+                TaskPriority.HIGH,
             )
 
-            # Verify priority was passed
             call_kwargs = mock_async.call_args.kwargs
             assert call_kwargs.get("priority") == TaskPriority.HIGH
 
@@ -970,7 +1051,7 @@ class TestAutoModeSelection:
                 ctx,
                 "do something",
                 "simple-worker",
-                "auto",  # auto mode - uses config's typical_complexity
+                "auto",
             )
 
             assert result == "Sync result"
@@ -1006,7 +1087,6 @@ class TestAutoModeSelection:
             task_tool = toolset.tools["task"]
 
             ctx = MockRunContext(deps=MockDeps())
-            # Complex task would normally be async, but config says needs context
             result = await task_tool.function(
                 ctx,
                 "do something",
@@ -1046,14 +1126,13 @@ class TestAutoModeSelection:
             task_tool = toolset.tools["task"]
 
             ctx = MockRunContext(deps=MockDeps())
-            # Auto mode should respect preferred_mode
             result = await task_tool.function(
                 ctx,
                 "do something",
                 "sync-worker",
                 "auto",
                 TaskPriority.NORMAL,
-                "complex",  # Would normally be async
+                "complex",
             )
 
             assert result == "Sync result"
@@ -1126,77 +1205,6 @@ class TestRunAsyncWithPriority:
         assert handle.priority == TaskPriority.HIGH
 
 
-class TestAskParentEdgeCases:
-    """Edge case tests for ask_parent functionality."""
-
-    @pytest.mark.asyncio
-    async def test_ask_parent_timeout(self):
-        """Test ask_parent handles timeout correctly."""
-        from subagents_pydantic_ai import InMemoryMessageBus
-
-        toolset = _create_ask_parent_toolset()
-        ask_parent_tool = toolset.tools["ask_parent"]
-
-        message_bus = InMemoryMessageBus()
-        message_bus.register_agent("parent")
-        message_bus.register_agent("subagent-123")
-
-        ctx = MockRunContext(deps=MockDeps())
-        # Mock a very short timeout
-        ctx._subagent_state = {
-            "message_bus": message_bus,
-            "task_id": "task-123",
-            "parent_id": "parent",
-            "agent_id": "subagent-123",
-        }
-
-        # Patch the timeout to be very short
-        with patch.object(message_bus, "ask", side_effect=asyncio.TimeoutError()):
-            result = await ask_parent_tool.function(ctx, "what is 2+2?")
-
-        assert "Error" in result
-        assert "not respond in time" in result
-
-    @pytest.mark.asyncio
-    async def test_ask_parent_parent_unavailable(self):
-        """Test ask_parent handles unavailable parent."""
-        from subagents_pydantic_ai import InMemoryMessageBus
-
-        toolset = _create_ask_parent_toolset()
-        ask_parent_tool = toolset.tools["ask_parent"]
-
-        message_bus = InMemoryMessageBus()
-        message_bus.register_agent("subagent-123")  # Don't register parent
-
-        ctx = MockRunContext(deps=MockDeps())
-        ctx._subagent_state = {
-            "message_bus": message_bus,
-            "task_id": "task-123",
-            "parent_id": "parent",
-            "agent_id": "subagent-123",
-        }
-
-        result = await ask_parent_tool.function(ctx, "question")
-        assert "Error" in result
-        assert "not available" in result
-
-    @pytest.mark.asyncio
-    async def test_ask_parent_no_message_bus_configured(self):
-        """Test ask_parent without message bus returns proper error."""
-        toolset = _create_ask_parent_toolset()
-        ask_parent_tool = toolset.tools["ask_parent"]
-
-        ctx = MockRunContext(deps=MockDeps())
-        ctx._subagent_state = {
-            "message_bus": None,
-            "task_id": None,
-        }
-
-        result = await ask_parent_tool.function(ctx, "question")
-        assert "Error" in result
-        assert "no communication channel" in result
-
-
 class TestToolsetFunctionsCoverage:
     """Tests to cover remaining toolset functions."""
 
@@ -1209,12 +1217,11 @@ class TestToolsetFunctionsCoverage:
             instructions="Won't work",
         )
 
-        # Create compiled subagent with agent=None
         mock_compiled = CompiledSubAgent(
             name=config["name"],
             description=config["description"],
             config=config,
-            agent=None,  # No agent
+            agent=None,
         )
 
         with patch(
@@ -1273,7 +1280,6 @@ class TestToolsetFunctionsCoverage:
             ctx = MockRunContext(deps=MockDeps())
             await task_tool.function(ctx, "do something", "worker", "sync")
 
-            # Verify agent.run was called with toolsets kwarg
             mock_agent.run.assert_called_once()
             call_kwargs = mock_agent.run.call_args
             assert "toolsets" in call_kwargs.kwargs
@@ -1317,10 +1323,8 @@ class TestToolsetFunctionsCoverage:
             ctx = MockRunContext(deps=MockDeps())
             await task_tool.function(ctx, "do something", "worker", "async")
 
-            # Wait for async task to complete
             await asyncio.sleep(0.1)
 
-            # Verify agent.run was called with toolsets kwarg
             mock_agent.run.assert_called_once()
             call_kwargs = mock_agent.run.call_args
             assert "toolsets" in call_kwargs.kwargs
@@ -1328,7 +1332,6 @@ class TestToolsetFunctionsCoverage:
     @pytest.mark.asyncio
     async def test_check_task_completed(self):
         """Test check_task returns result for completed task."""
-
         config = SubAgentConfig(
             name="worker",
             description="Worker",
@@ -1359,14 +1362,11 @@ class TestToolsetFunctionsCoverage:
 
             ctx = MockRunContext(deps=MockDeps())
 
-            # Start async task
             result = await task_tool.function(ctx, "do something", "worker", "async")
             task_id = result.split("Task ID: ")[1].split("\n")[0]
 
-            # Wait for task to complete
             await asyncio.sleep(0.1)
 
-            # Check task status
             status = await check_tool.function(ctx, task_id)
             assert "completed" in status.lower()
             assert "Task done successfully" in status
@@ -1404,14 +1404,11 @@ class TestToolsetFunctionsCoverage:
 
             ctx = MockRunContext(deps=MockDeps())
 
-            # Start async task that will fail
             result = await task_tool.function(ctx, "do something", "worker", "async")
             task_id = result.split("Task ID: ")[1].split("\n")[0]
 
-            # Wait for task to fail
             await asyncio.sleep(0.1)
 
-            # Check task status
             status = await check_tool.function(ctx, task_id)
             assert "failed" in status.lower()
             assert "Task crashed" in status
@@ -1419,7 +1416,6 @@ class TestToolsetFunctionsCoverage:
     @pytest.mark.asyncio
     async def test_answer_subagent_success(self):
         """Test answer_subagent sends answer to waiting task."""
-
         config = SubAgentConfig(
             name="helper",
             description="Helper",
@@ -1444,11 +1440,6 @@ class TestToolsetFunctionsCoverage:
 
             answer_tool = toolset.tools["answer_subagent"]
 
-            # Access internal task manager and add a waiting task
-            # We need to create a handle in the WAITING_FOR_ANSWER state
-
-            # Get the internal task manager by accessing the closure
-            # Since this is tricky, we'll mock the behavior instead
             ctx = MockRunContext(deps=MockDeps())
             result = await answer_tool.function(ctx, "nonexistent", "answer")
             assert "Error" in result
@@ -1486,14 +1477,11 @@ class TestToolsetFunctionsCoverage:
 
             ctx = MockRunContext(deps=MockDeps())
 
-            # Start async task
             result = await task_tool.function(ctx, "do work", "worker", "async")
             task_id = result.split("Task ID: ")[1].split("\n")[0]
 
-            # Wait for task to complete
             await asyncio.sleep(0.1)
 
-            # Try to answer a completed task
             answer_result = await answer_tool.function(ctx, task_id, "answer")
             assert "Error" in answer_result
             assert "not waiting" in answer_result
@@ -1508,7 +1496,6 @@ class TestToolsetFunctionsCoverage:
         )
 
         mock_agent = MagicMock()
-        # Create a long-running task
         mock_agent.run = AsyncMock(side_effect=lambda *a, **kw: asyncio.sleep(10))
 
         mock_compiled = CompiledSubAgent(
@@ -1532,11 +1519,9 @@ class TestToolsetFunctionsCoverage:
 
             ctx = MockRunContext(deps=MockDeps())
 
-            # Start async task
             result = await task_tool.function(ctx, "long running task", "worker", "async")
             task_id = result.split("Task ID: ")[1].split("\n")[0]
 
-            # List tasks before completion
             task_list = await list_tool.function(ctx)
             assert task_id in task_list
             assert "worker" in task_list
@@ -1575,11 +1560,9 @@ class TestToolsetFunctionsCoverage:
 
             ctx = MockRunContext(deps=MockDeps())
 
-            # Start async task
             result = await task_tool.function(ctx, "long task", "worker", "async")
             task_id = result.split("Task ID: ")[1].split("\n")[0]
 
-            # Soft cancel
             cancel_result = await cancel_tool.function(ctx, task_id)
             assert "Cancellation requested" in cancel_result
 
@@ -1616,11 +1599,9 @@ class TestToolsetFunctionsCoverage:
 
             ctx = MockRunContext(deps=MockDeps())
 
-            # Start async task
             result = await task_tool.function(ctx, "long task", "worker", "async")
             task_id = result.split("Task ID: ")[1].split("\n")[0]
 
-            # Hard cancel
             cancel_result = await cancel_tool.function(ctx, task_id)
             assert "cancelled" in cancel_result.lower()
 
@@ -1645,10 +1626,8 @@ class TestRunAsyncEdgeCases:
         message_bus = InMemoryMessageBus()
         task_manager = TaskManager(message_bus=message_bus)
 
-        # Pre-register the agent to trigger the ValueError branch
         message_bus.register_agent("subagent-task-123")
 
-        # This should not fail even though agent is already registered
         result = await _run_async(
             agent=mock_agent,
             config=config,
@@ -1688,7 +1667,6 @@ class TestRunAsyncEdgeCases:
             message_bus=message_bus,
         )
 
-        # Wait for task to be cancelled
         await asyncio.sleep(0.1)
 
         handle = task_manager.get_handle("task-cancel")
@@ -1720,11 +1698,9 @@ class TestCheckTaskStatusBranches:
             agent=MagicMock(),
         )
 
-        # Create mocked toolset with injected task_manager
         message_bus = InMemoryMessageBus()
         task_manager = TaskManager(message_bus=message_bus)
 
-        # Add a handle in WAITING_FOR_ANSWER state
         handle = TaskHandle(
             task_id="test-task-123",
             subagent_name="worker",
@@ -1756,7 +1732,6 @@ class TestCheckTaskStatusBranches:
             check_tool = toolset.tools["check_task"]
             ctx = MockRunContext(deps=MockDeps())
 
-            # Check task in WAITING_FOR_ANSWER state
             result = await check_tool.function(ctx, "test-task-123")
             assert "waiting_for_answer" in result.lower()
             assert "What is the answer?" in result
@@ -1783,17 +1758,15 @@ class TestCheckTaskStatusBranches:
             agent=MagicMock(),
         )
 
-        # Create mocked toolset with injected task_manager
         message_bus = InMemoryMessageBus()
         task_manager = TaskManager(message_bus=message_bus)
 
-        # Add a handle in RUNNING state with started_at set
         handle = TaskHandle(
             task_id="test-task-running",
             subagent_name="worker",
             description="test task",
             status=TaskStatus.RUNNING,
-            started_at=datetime.now(),  # This is the key - needs started_at set
+            started_at=datetime.now(),
         )
         task_manager.handles["test-task-running"] = handle
 
@@ -1819,7 +1792,6 @@ class TestCheckTaskStatusBranches:
             check_tool = toolset.tools["check_task"]
             ctx = MockRunContext(deps=MockDeps())
 
-            # Check task - should show running with elapsed time
             status = await check_tool.function(ctx, "test-task-running")
             assert "running" in status.lower()
             assert "Running for:" in status
@@ -1844,17 +1816,15 @@ class TestCheckTaskStatusBranches:
             agent=MagicMock(),
         )
 
-        # Create mocked toolset with injected task_manager
         message_bus = InMemoryMessageBus()
         task_manager = TaskManager(message_bus=message_bus)
 
-        # Add a handle in PENDING state WITHOUT started_at
         handle = TaskHandle(
             task_id="test-task-pending",
             subagent_name="worker",
             description="test pending task",
             status=TaskStatus.PENDING,
-            started_at=None,  # No started_at - hits the else branch
+            started_at=None,
         )
         task_manager.handles["test-task-pending"] = handle
 
@@ -1880,10 +1850,9 @@ class TestCheckTaskStatusBranches:
             check_tool = toolset.tools["check_task"]
             ctx = MockRunContext(deps=MockDeps())
 
-            # Check task - should show pending without elapsed time
             status = await check_tool.function(ctx, "test-task-pending")
             assert "pending" in status.lower()
-            assert "Running for:" not in status  # No elapsed time shown
+            assert "Running for:" not in status
 
 
 class TestAnswerSubagentCoverage:
@@ -1891,7 +1860,7 @@ class TestAnswerSubagentCoverage:
 
     @pytest.mark.asyncio
     async def test_answer_subagent_send_success(self):
-        """Test answer_subagent successfully sends answer."""
+        """Test answer_subagent successfully sends answer via fallback path."""
         from subagents_pydantic_ai import InMemoryMessageBus
         from subagents_pydantic_ai.message_bus import TaskManager
         from subagents_pydantic_ai.types import TaskHandle, TaskStatus
@@ -1909,14 +1878,12 @@ class TestAnswerSubagentCoverage:
             agent=MagicMock(),
         )
 
-        # Create mocked toolset with injected task_manager and message_bus
         message_bus = InMemoryMessageBus()
         task_manager = TaskManager(message_bus=message_bus)
 
-        # Register the subagent to receive messages
-        message_bus.register_agent("helper")
+        # Register the subagent with correct ID
+        message_bus.register_agent("subagent-test-task-456")
 
-        # Add a handle in WAITING_FOR_ANSWER state
         handle = TaskHandle(
             task_id="test-task-456",
             subagent_name="helper",
@@ -1948,11 +1915,9 @@ class TestAnswerSubagentCoverage:
             answer_tool = toolset.tools["answer_subagent"]
             ctx = MockRunContext(deps=MockDeps())
 
-            # Answer the waiting task
             result = await answer_tool.function(ctx, "test-task-456", "The answer is 42")
             assert "Answer sent" in result
 
-            # Verify handle was updated
             assert handle.status == TaskStatus.RUNNING
             assert handle.pending_question is None
 
@@ -1976,13 +1941,9 @@ class TestAnswerSubagentCoverage:
             agent=MagicMock(),
         )
 
-        # Create mocked toolset with injected task_manager and message_bus
         message_bus = InMemoryMessageBus()
         task_manager = TaskManager(message_bus=message_bus)
 
-        # DO NOT register the subagent - this will cause KeyError
-
-        # Add a handle in WAITING_FOR_ANSWER state
         handle = TaskHandle(
             task_id="test-task-789",
             subagent_name="helper",
@@ -2014,7 +1975,6 @@ class TestAnswerSubagentCoverage:
             answer_tool = toolset.tools["answer_subagent"]
             ctx = MockRunContext(deps=MockDeps())
 
-            # Try to answer - should fail because agent not registered
             result = await answer_tool.function(ctx, "test-task-789", "The answer is 42")
             assert "Error" in result
             assert "not available" in result
@@ -2039,7 +1999,6 @@ class TestMessageBusBranchCoverage:
             status="running",
         )
 
-        # Register the worker agent
         message_bus.register_agent("worker")
 
         async def long_task():
@@ -2050,11 +2009,9 @@ class TestMessageBusBranchCoverage:
 
         task_manager.create_task("task-1", long_task(), handle)
 
-        # Soft cancel should send message
         result = await task_manager.soft_cancel("task-1")
         assert result is True
 
-        # Verify message was sent
         queue = message_bus._queues["worker"]
         msg = await asyncio.wait_for(queue.get(), timeout=1.0)
         assert msg.type == MessageType.CANCEL_REQUEST
@@ -2082,7 +2039,6 @@ class TestMessageBusBranchCoverage:
 
         task_manager.create_task("task-1", long_task(), handle)
 
-        # Hard cancel
         result = await task_manager.hard_cancel("task-1")
         assert result is True
         assert handle.status == "cancelled"
@@ -2096,6 +2052,5 @@ class TestMessageBusBranchCoverage:
         message_bus = InMemoryMessageBus()
         message_bus.register_agent("agent")
 
-        # Get messages from empty queue
         messages = await message_bus.get_messages("agent", timeout=0.0)
         assert messages == []
