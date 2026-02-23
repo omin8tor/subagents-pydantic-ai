@@ -145,6 +145,7 @@ def create_subagent_toolset(
     max_nesting_depth: int = 0,
     id: str | None = None,
     registry: Any | None = None,
+    default_usage_limits: Any | None = None,
 ) -> FunctionToolset[Any]:
     """Create a toolset for delegating tasks to subagents.
 
@@ -168,6 +169,9 @@ def create_subagent_toolset(
         max_nesting_depth: Maximum depth for nested subagents. 0 means
             subagents cannot spawn their own subagents.
         id: Optional toolset ID. Defaults to "subagents".
+        default_usage_limits: Default usage limits applied to all subagent runs
+            (accepts ``pydantic_ai.usage.UsageLimits``). Can be overridden
+            per-subagent via ``usage_limits`` in ``SubAgentConfig``.
 
     Returns:
         FunctionToolset configured with subagent management tools.
@@ -270,6 +274,8 @@ def create_subagent_toolset(
 
         runtime_toolsets = toolsets_factory(subagent_deps) if toolsets_factory else None
 
+        effective_usage_limits = config.get("usage_limits") or default_usage_limits
+
         task_id = str(uuid.uuid4())[:8]
 
         if mode == "auto":
@@ -291,6 +297,7 @@ def create_subagent_toolset(
                 deps=subagent_deps,
                 task_id=task_id,
                 extra_toolsets=runtime_toolsets,
+                usage_limits=effective_usage_limits,
             )
         else:
             return await _run_async(
@@ -304,6 +311,7 @@ def create_subagent_toolset(
                 extra_toolsets=runtime_toolsets,
                 priority=priority,
                 pending_question_messages=pending_question_messages,
+                usage_limits=effective_usage_limits,
             )
 
     @toolset.tool
@@ -478,6 +486,7 @@ async def _run_sync(
     deps: Any,
     task_id: str,
     extra_toolsets: list[Any] | None = None,
+    usage_limits: Any | None = None,
 ) -> str:
     """Run a subagent task synchronously (blocking).
 
@@ -493,6 +502,8 @@ async def _run_sync(
         deps: Dependencies for the subagent.
         task_id: Unique task identifier.
         extra_toolsets: Additional toolsets to pass to agent.run().
+        usage_limits: Optional usage limits (``pydantic_ai.usage.UsageLimits``)
+            to cap model usage for this run.
 
     Returns:
         The subagent's response.
@@ -507,6 +518,8 @@ async def _run_sync(
     )
 
     run_kwargs: dict[str, Any] = {"deps": deps}
+    if usage_limits is not None:
+        run_kwargs["usage_limits"] = usage_limits
     if extra_toolsets:
         run_kwargs["toolsets"] = extra_toolsets
 
@@ -545,6 +558,7 @@ async def _run_async(
     priority: TaskPriority = TaskPriority.NORMAL,
     extra_toolsets: list[Any] | None = None,
     pending_question_messages: dict[str, AgentMessage] | None = None,
+    usage_limits: Any | None = None,
 ) -> str:
     """Run a subagent task asynchronously (background).
 
@@ -560,6 +574,8 @@ async def _run_async(
         extra_toolsets: Additional toolsets to pass to agent.run().
         pending_question_messages: Shared dict for tracking pending question
             messages so ``answer_subagent`` can resolve the correct future.
+        usage_limits: Optional usage limits (``pydantic_ai.usage.UsageLimits``)
+            to cap model usage for this run.
 
     Returns:
         Task handle information as string.
@@ -602,6 +618,8 @@ async def _run_async(
         )
 
         run_kwargs: dict[str, Any] = {"deps": deps}
+        if usage_limits is not None:
+            run_kwargs["usage_limits"] = usage_limits
         if extra_toolsets:
             run_kwargs["toolsets"] = extra_toolsets
 

@@ -143,6 +143,8 @@ class SubAgentConfig(TypedDict, total=False):
 
     Optional fields:
         model: LLM model to use (defaults to parent's default)
+        usage_limits: Per-subagent usage limits (accepts ``pydantic_ai.usage.UsageLimits``).
+            Overrides the toolset-level ``default_usage_limits`` when set.
         can_ask_questions: Whether subagent can ask parent questions
         max_questions: Maximum questions per task
         preferred_mode: Default execution mode preference for this subagent
@@ -184,6 +186,7 @@ class SubAgentConfig(TypedDict, total=False):
     description: str
     instructions: str
     model: NotRequired[str]
+    usage_limits: NotRequired[Any]
     can_ask_questions: NotRequired[bool]
     max_questions: NotRequired[int]
     preferred_mode: NotRequired[Literal["sync", "async", "auto"]]

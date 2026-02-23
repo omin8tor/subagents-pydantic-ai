@@ -2054,3 +2054,168 @@ class TestMessageBusBranchCoverage:
 
         messages = await message_bus.get_messages("agent", timeout=0.0)
         assert messages == []
+
+
+class TestUsageLimits:
+    """Tests for usage_limits feature."""
+
+    @pytest.mark.asyncio
+    async def test_run_sync_passes_usage_limits(self):
+        """Test _run_sync passes usage_limits to agent.run() when provided."""
+        mock_agent = MagicMock()
+        mock_agent.run = AsyncMock(return_value=MockResult("done"))
+
+        config = SubAgentConfig(
+            name="test",
+            description="Test agent",
+            instructions="Do test",
+        )
+
+        sentinel_limits = MagicMock(name="UsageLimits")
+
+        await _run_sync(
+            agent=mock_agent,
+            config=config,
+            description="do the thing",
+            deps=MockDeps(),
+            task_id="task-limits-1",
+            usage_limits=sentinel_limits,
+        )
+
+        mock_agent.run.assert_called_once()
+        call_kwargs = mock_agent.run.call_args.kwargs
+        assert call_kwargs["usage_limits"] is sentinel_limits
+
+    @pytest.mark.asyncio
+    async def test_run_sync_omits_usage_limits_when_none(self):
+        """Test _run_sync does NOT pass usage_limits when None."""
+        mock_agent = MagicMock()
+        mock_agent.run = AsyncMock(return_value=MockResult("done"))
+
+        config = SubAgentConfig(
+            name="test",
+            description="Test agent",
+            instructions="Do test",
+        )
+
+        await _run_sync(
+            agent=mock_agent,
+            config=config,
+            description="do the thing",
+            deps=MockDeps(),
+            task_id="task-limits-2",
+        )
+
+        mock_agent.run.assert_called_once()
+        call_kwargs = mock_agent.run.call_args.kwargs
+        assert "usage_limits" not in call_kwargs
+
+    @pytest.mark.asyncio
+    async def test_run_async_passes_usage_limits(self):
+        """Test _run_async passes usage_limits to agent.run() when provided."""
+        from subagents_pydantic_ai import InMemoryMessageBus, TaskManager
+
+        mock_agent = MagicMock()
+        mock_agent.run = AsyncMock(return_value=MockResult("done"))
+
+        config = SubAgentConfig(
+            name="test",
+            description="Test agent",
+            instructions="Do test",
+        )
+
+        message_bus = InMemoryMessageBus()
+        task_manager = TaskManager(message_bus=message_bus)
+
+        sentinel_limits = MagicMock(name="UsageLimits")
+
+        await _run_async(
+            agent=mock_agent,
+            config=config,
+            description="do the thing",
+            deps=MockDeps(),
+            task_id="task-limits-3",
+            task_manager=task_manager,
+            message_bus=message_bus,
+            usage_limits=sentinel_limits,
+        )
+
+        await asyncio.sleep(0.1)
+
+        mock_agent.run.assert_called_once()
+        call_kwargs = mock_agent.run.call_args.kwargs
+        assert call_kwargs["usage_limits"] is sentinel_limits
+
+    @pytest.mark.asyncio
+    async def test_create_subagent_toolset_default_usage_limits(self):
+        """Test create_subagent_toolset with default_usage_limits passes it through."""
+        config = SubAgentConfig(
+            name="worker",
+            description="Worker",
+            instructions="Work",
+        )
+
+        sentinel_limits = MagicMock(name="DefaultUsageLimits")
+
+        with (
+            patch(
+                "subagents_pydantic_ai.toolset._compile_subagent",
+                return_value=_make_mock_compiled_subagent(config),
+            ),
+            patch(
+                "subagents_pydantic_ai.toolset._run_sync",
+                new_callable=AsyncMock,
+                return_value="done",
+            ) as mock_run_sync,
+        ):
+            toolset = create_subagent_toolset(
+                subagents=[config],
+                include_general_purpose=False,
+                default_usage_limits=sentinel_limits,
+            )
+
+            task_tool = toolset.tools["task"]
+            ctx = MockRunContext(deps=MockDeps())
+            await task_tool.function(ctx, "do something", "worker", "sync")
+
+            mock_run_sync.assert_called_once()
+            call_kwargs = mock_run_sync.call_args.kwargs
+            assert call_kwargs["usage_limits"] is sentinel_limits
+
+    @pytest.mark.asyncio
+    async def test_per_config_usage_limits_overrides_default(self):
+        """Test per-config usage_limits overrides default_usage_limits."""
+        per_config_limits = MagicMock(name="PerConfigLimits")
+        default_limits = MagicMock(name="DefaultLimits")
+
+        config = SubAgentConfig(
+            name="worker",
+            description="Worker",
+            instructions="Work",
+            usage_limits=per_config_limits,
+        )
+
+        with (
+            patch(
+                "subagents_pydantic_ai.toolset._compile_subagent",
+                return_value=_make_mock_compiled_subagent(config),
+            ),
+            patch(
+                "subagents_pydantic_ai.toolset._run_sync",
+                new_callable=AsyncMock,
+                return_value="done",
+            ) as mock_run_sync,
+        ):
+            toolset = create_subagent_toolset(
+                subagents=[config],
+                include_general_purpose=False,
+                default_usage_limits=default_limits,
+            )
+
+            task_tool = toolset.tools["task"]
+            ctx = MockRunContext(deps=MockDeps())
+            await task_tool.function(ctx, "do something", "worker", "sync")
+
+            mock_run_sync.assert_called_once()
+            call_kwargs = mock_run_sync.call_args.kwargs
+            assert call_kwargs["usage_limits"] is per_config_limits
